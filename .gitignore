@@ -1,0 +1,11 @@
+*.exe
+*.lnk
+*.dll
+*.pdb
+access-backup.json
+scratch-access-backup.json
+install.json
+pc-role.json
+.codex/
+.claude/
+codex-root.created
