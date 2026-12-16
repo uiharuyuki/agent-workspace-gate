@@ -101,29 +101,28 @@ function Invoke-PathCheck([string]$Exe, [string]$Path) {
 }
 
 function Test-Launcher([string]$Exe) {
-    if ((Invoke-PathCheck $Exe '') -ne 2 -or (Invoke-PathCheck $Exe 'C:\') -ne 2) {
-        throw "Launcher accepted an unspecified or C workspace: $Exe"
+    if ((Invoke-PathCheck $Exe '') -ne 2 -or (Invoke-PathCheck $Exe '.') -ne 2) {
+        throw "Launcher accepted an unspecified or relative workspace: $Exe"
     }
-    $drive = [IO.DriveInfo]::GetDrives() | Where-Object {
-        $_.IsReady -and $_.Name -ne 'C:\' -and $_.DriveType -in @('Fixed','Removable')
-    } | Select-Object -First 1
-    if ($drive) {
-        if ((Invoke-PathCheck $Exe $drive.RootDirectory.FullName) -ne 0) {
-            throw "Launcher rejected the available non-C volume: $($drive.Name)"
-        }
-    } else {
-        Write-Warning 'No non-C local volume was available for the positive launcher test.'
+    if ((Invoke-PathCheck $Exe $env:SystemRoot) -ne 0) {
+        throw "Launcher rejected an existing local workspace: $Exe"
+    }
+    $missing = Join-Path ([IO.Path]::GetTempPath()) ('WorkspaceGateMissing.' + [guid]::NewGuid().ToString('N'))
+    if ((Invoke-PathCheck $Exe $missing) -ne 2 -or (Test-Path -LiteralPath $missing)) {
+        throw "Launcher created or accepted a missing workspace: $Exe"
     }
 }
 
 function Build-Launcher([string]$Name, [string]$Destination) {
     if (!$csc) { throw 'Windows .NET Framework C# compiler (csc.exe) was not found.' }
     $item = $catalog[$Name]
-    $source = Join-Path (Join-Path $PSScriptRoot 'src') $item.Source
+    $sourceDirectory = Join-Path $PSScriptRoot 'src'
+    $source = Join-Path $sourceDirectory $item.Source
+    $commonSource = Join-Path $sourceDirectory 'WorkspaceLauncher.cs'
     $arguments = @('/nologo','/target:winexe','/codepage:65001','/optimize+',
-        '/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll',"/out:$Destination")
+        '/reference:System.Windows.Forms.dll',"/out:$Destination")
     if ($item.Define) { $arguments += $item.Define }
-    & $csc @arguments $source
+    & $csc @arguments $commonSource $source
     if ($LASTEXITCODE -ne 0) { throw "Launcher compilation failed for $Name." }
     Test-Launcher $Destination
 }
@@ -171,7 +170,10 @@ function Install-Launchers {
             $link.WorkingDirectory = $install
             $link.Save()
             $links += $linkPath
-            if ((Read-Shortcut $linkPath).TargetPath -ne $exe) { throw "Shortcut verification failed: $linkPath" }
+            $saved = Read-Shortcut $linkPath
+            if ($saved.TargetPath -ne $exe -or $saved.Arguments) {
+                throw "Shortcut verification failed: $linkPath"
+            }
         }
         $created += $receipt
         $data = [pscustomobject]@{ Version=1; Sid=$sid; Components=@($present.Name) } | ConvertTo-Json
@@ -193,8 +195,11 @@ function Get-InstallStatus {
         $item = $catalog[$name]
         $path = Join-Path $menu ($item.Title + '.lnk')
         $exe = Join-Path $install $item.Exe
-        $ready = (Test-Path -LiteralPath $exe -PathType Leaf) -and
-            (Test-Path -LiteralPath $path -PathType Leaf) -and (Read-Shortcut $path).TargetPath -eq $exe
+        $ready = $false
+        if ((Test-Path -LiteralPath $exe -PathType Leaf) -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+            $shortcut = Read-Shortcut $path
+            $ready = $shortcut.TargetPath -eq $exe -and !$shortcut.Arguments
+        }
         $guardState = if ($item.Guard -and (Test-Path -LiteralPath (Join-Path $install $item.Backup))) {
             (& (Join-Path $install $item.Guard) -Action Status).Active
         } else { $false }
