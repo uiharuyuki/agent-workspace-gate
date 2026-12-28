@@ -1,72 +1,45 @@
-# Agent Workspace Gate
+﻿# Agent Workspace Gate
 
-CodexとClaude Code向けのWindowsツールです。ローカル作業を始めるときに、成果物を確認しやすいフォルダーを自分で選べます。アプリの既定の作業場所に成果物が溜まるのを抑えるためのツールです。
+Codex、Claude Desktop、Claude Code CLI 用の Windows ツールです。作業先を選ぶランチャーを追加し、対応アプリの既定作業場所で新しい作業フォルダーが作られることを制限できます。
 
-Codex App、Claude Code CLI、Claude DesktopのCodeタブに対応した専用ランチャーを用意します。Codex AppとClaude Desktopには、作業先を省略したときにCドライブの既定の場所へ作業フォルダを自動作成するのを防ぐ、任意のアクセス制限も用意します。
+## インストール
 
-## 前提
+1. GitHub の Releases から ZIP をダウンロードします。
+2. ZIP を展開します。
+3. `Install.cmd` をダブルクリックします。管理者権限は不要です。
 
-- Windows、C: があるPC、対象アプリの通常インストール。アクセス制限にはC:のNTFSが必要です。
-- PowerShell 7と、Windows付属の .NET Framework C# コンパイラで検証しています。Windows PowerShell 5.1を使う場合も、組織や端末の実行ポリシーに従ってください。管理者としての実行は不要です。
-- Claude Code CLIは `%USERPROFILE%\.local\bin\claude.exe` にインストールされた公式のネイティブ版を対象にします。Claude DesktopはMicrosoft Store形式のWindows版を対象にします。
-- インストーラーは各アプリをインストールしません。アプリの準備はそれぞれの公式手順に従ってください。
+Windows SmartScreen やダウンロードファイルのブロックが表示されることがあります。配布元と ZIP の内容を確認してください。必要なら ZIP または展開したファイルのプロパティから「ブロックの解除」を選んでください。Install.cmd はこの起動中の PowerShell プロセスに限り `-ExecutionPolicy Bypass` を指定します。システム全体の実行ポリシーは変更しません。
 
-## 導入
+インストール時は対応アプリの検出、ランチャーのビルドとテスト、スタートメニューへの登録を行います。Codex（ChatGPT）や Claude Desktop が起動中の場合は、終了するよう案内します。結果はアプリごとに「制限あり」「ランチャーのみ」「未対応」「要確認」と理由で表示します。
 
-まずソースを確認し、PowerShellでこのリポジトリを開きます。
+旧版が入っている場合も、そのまま `Install.cmd` を実行すれば、権限を元に戻してから入れ直します。「要確認」は以前の制限を元に戻せなかった状態です。表示されたフォルダーの権限を確認してください。
+
+## 何が制限されるか
+
+- Codex: `%USERPROFILE%\Documents\Codex` と既存の日付フォルダー
+- Claude Desktop: `%APPDATA%\Claude\scratch-workspaces` および存在する `%LOCALAPPDATA%\Claude-Data\<パッケージファミリー>\scratch-workspaces` のルート、GUID 形式の account / org フォルダー
+- Claude Code CLI: 作業先を選ぶランチャーのみ
+
+Claude Desktop の既存セッションフォルダーやその ACL、内容には触れません。制限は対象場所での新規フォルダー作成を拒否します。作業するときはスタートメニューの「Choose Workspace」から既存のローカルフォルダーを選んでください。
+
+## 注意点
+
+Claude Desktop の保存先判定は、公開仕様ではないアプリ内フォルダー構成に依存します。アプリ更新で構成が変わると制限が効かなくなる可能性があります。アカウントを切り替えた後や `Status` の `GuardActive` が `False` の場合は、アプリを閉じて `Install.cmd` を再実行してください。Codex の制限は従来どおりです。アクセス制限には C: の NTFS が必要です。環境変数 `CLAUDE_USER_DATA_DIR` を設定している場合、Claude Desktop の制限は設定しません。
+
+## 解除
+
+展開したフォルダーの `Uninstall.cmd` をダブルクリックすると、保存した ACL を復元してランチャーとショートカットを削除します。ACL に導入後の変更が見つかった場合は復元を止め、回復用 journal を残します。
+
+Windows の「設定 > アプリ」からも解除できます（ZIP の展開先を削除した後でも可能です）。
+
+## 上級者向け
+
+PowerShell から状態確認・テストを実行できます。
 
 ```powershell
 .\WorkspaceGate.ps1 -Action Check
 .\WorkspaceGate.ps1 -Action Test
-.\WorkspaceGate.ps1 -Action Install
-```
-
-`Check` は対象アプリと想定保存先を表示します。`Test` はこのPCの一時フォルダーで、選択先の判定、フォルダー作成の拒否、解除を検証します。`Install` は、作業先をその都度選ぶ **Choose Workspace** をスタートメニューの **Agent Workspace Gate** に追加します。
-
-上書き更新する場合は、旧版を `Uninstall` で解除してから再導入してください。
-
-Windowsがダウンロードされたスクリプトをブロックした場合は、ポリシーを変える前に、ダウンロード元とソースを確認してください。実行ポリシーの扱いは [Microsoftの公式案内](https://learn.microsoft.com/powershell/module/microsoft.powershell.utility/unblock-file) を参照してください。
-
-## 作業を始める
-
-- スタートメニューから対象アプリの **Choose Workspace** を開き、既存のローカルフォルダーを選びます。ダウンロードを含め、Cドライブでも別ドライブでも選べます。
-- 既定の作業先はありません。作業用のフォルダーを自動作成せず、選択をキャンセルするとランチャーは終了します。専用のプロジェクトを事前登録する必要はありません。
-- Codex Appの「このPC」から直接始める場合も、作業先のフォルダーを選んでから送信します。同じ場所を繰り返し使うなら、アプリ内でローカルプロジェクトとして登録できます。
-- Claude Desktopで作業先の信頼確認が表示されたら、表示されたフォルダーを確認してください。その後も「フォルダーなし」になる場合は、Code画面のフォルダー欄から同じフォルダーを選び直してから始めます。
-
-## 任意のアクセス制限
-
-アプリ自身が作業先を自動作成する場所を制限したい場合は、対象アプリの保存先が次の既定値であることを確認してから、アプリを閉じて適用します。
-
-| 対象 | 制限するフォルダ |
-| --- | --- |
-| Codex | `%USERPROFILE%\Documents\Codex` とその直下の既存の日付フォルダ |
-| Claude Desktop | `%LOCALAPPDATA%\Claude-Data\<パッケージファミリー名>\scratch-workspaces` |
-
-```powershell
-.\WorkspaceGate.ps1 -Action ApplyGuard -Component Codex -ConfirmDefaultWorkspace
-.\WorkspaceGate.ps1 -Action ApplyGuard -Component ClaudeDesktop -ConfirmDefaultWorkspace
 .\WorkspaceGate.ps1 -Action Status
 ```
 
-アプリ標準の保存先を変えている場合や、別の手段で保存先が管理されている場合は、このアクセス制限を適用しないでください。Claude Desktopの一時作業先に既存データがある場合は、アクセス制限の適用を中止します。既存の履歴・アプリ設定は変更しません。
-
-制限を適用した後、Codex Appのローカル新規チャットをプロジェクト未指定で開くと、最初の送信時などに `EPERM` が出る場合があります。フォルダーを選んでから開始してください。アクセス制限は既定のフォルダだけを対象とし、Cドライブ全体での書き込みを制限するものではありません。Claude Code CLIを別経路から直接起動すると、専用ランチャーの判定は適用されません。
-
-## 解除
-
-```powershell
-.\WorkspaceGate.ps1 -Action RemoveGuard -Component Codex
-.\WorkspaceGate.ps1 -Action RemoveGuard -Component ClaudeDesktop
-.\WorkspaceGate.ps1 -Action Uninstall
-```
-
-`Uninstall` はこのツールが適用した権限を復元してから、このツールのランチャーとショートカットを取り除きます。権限が導入後に別の操作で変わっていた場合は停止し、復元用のファイルをそのPCに残します。
-
-## 検証範囲
-
-ローカルの仮フォルダとランチャーのパス判定を検証します。別PCのアプリバージョンや管理ポリシー、実作業の保存先は、各PCで確認してください。本ツールはOpenAIおよびAnthropicの公式製品ではありません。
-
-## ライセンス
-
-[MIT License](LICENSE) で配布しています。
+本ツールは OpenAI および Anthropic の公式製品ではありません。MIT License で配布しています。

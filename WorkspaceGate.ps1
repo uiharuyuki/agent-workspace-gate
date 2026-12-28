@@ -1,19 +1,35 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [ValidateSet('Check','Test','Install','Status','ApplyGuard','RemoveGuard','Uninstall')]
     [string]$Action = 'Check',
     [ValidateSet('All','Codex','ClaudeCli','ClaudeDesktop')]
     [string]$Component = 'All',
-    [switch]$ConfirmDefaultWorkspace
+    [switch]$ConfirmDefaultWorkspace,
+    [switch]$Pause,
+    # テスト専用。環境変数も TEMP 内の同じフォルダーへ向けた場合だけ受け付ける。
+    [string]$TestRoot
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Windows is required.' }
 
 $install = Join-Path $env:LOCALAPPDATA 'AgentWorkspaceGate'
-$menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Agent Workspace Gate'
 $receipt = Join-Path $install 'install.json'
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AgentWorkspaceGate'
+if ($TestRoot) {
+    $prefix = $TestRoot + '\'
+    if ((Split-Path $TestRoot -Parent) -ne [IO.Path]::GetTempPath().TrimEnd('\') -or
+        (Split-Path $TestRoot -Leaf) -notmatch '^WorkspaceGateE2ETest\.[0-9a-f]{32}$' -or
+        @($env:USERPROFILE, $env:LOCALAPPDATA, $env:APPDATA | Where-Object { !"$_".StartsWith($prefix) }).Count) {
+        throw 'TestRoot requires a dedicated fixture with redirected profile variables.'
+    }
+    $menu = Join-Path $TestRoot 'Programs\Agent Workspace Gate'
+    $uninstallKey = $null
+} else {
+    # 偽プロファイルでは解決できないため、テスト時は呼ばない。
+    $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Agent Workspace Gate'
+}
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $csc = @('Microsoft.NET\Framework64\v4.0.30319\csc.exe','Microsoft.NET\Framework\v4.0.30319\csc.exe') |
     ForEach-Object { Join-Path $env:SystemRoot $_ } |
@@ -61,7 +77,12 @@ function Get-SupportedApps {
         $protocol = (Get-AppxPackageManifest -Package $claude).SelectNodes("//*[local-name()='Protocol']") | ForEach-Object Name
         $desktopAvailable = $protocol -contains 'claude'
     }
-    $scratch = if ($claude) { Join-Path $env:LOCALAPPDATA ('Claude-Data\' + $claude.PackageFamilyName + '\scratch-workspaces') }
+    $scratchCandidates = @(Join-Path $env:APPDATA 'Claude\scratch-workspaces')
+    if ($claude) { $scratchCandidates += Join-Path $env:LOCALAPPDATA ('Claude-Data\' + $claude.PackageFamilyName + '\scratch-workspaces') }
+    $scratch = @($scratchCandidates | ForEach-Object {
+        $exists = if (Test-Path -LiteralPath $_ -PathType Container) { '存在する' } else { '存在しない' }
+        "$_ [$exists]"
+    })
     [pscustomobject]@{ Name='Codex'; Available=$codexAvailable; DefaultGuardPath=$codexRoot }
     [pscustomobject]@{ Name='ClaudeCli'; Available=(Test-Path -LiteralPath $cli -PathType Leaf); DefaultGuardPath=$null }
     [pscustomobject]@{ Name='ClaudeDesktop'; Available=$desktopAvailable; DefaultGuardPath=$scratch }
@@ -138,54 +159,174 @@ function Test-Builds {
     }
 }
 
-function Install-Launchers {
-    $present = @(Get-SupportedApps | Where-Object { $_.Available -and ($Component -eq 'All' -or $_.Name -eq $Component) })
-    if (!$present.Count) { throw 'No supported application was found for the selected component.' }
-    if (Test-Path -LiteralPath $install) { throw 'The installation directory already exists. Use Status or Uninstall first.' }
-    if (Test-Path -LiteralPath $menu) { throw 'The Start Menu folder already exists. Review it before installation.' }
-    Assert-PhysicalDirectory ([IO.Path]::GetDirectoryName($install))
-    Assert-PhysicalDirectory ([IO.Path]::GetDirectoryName($menu))
-    $created = @()
-    $links = @()
-    $menuCreated = $false
-    New-Item -Path $install -ItemType Directory | Out-Null
-    try {
-        New-Item -Path $menu -ItemType Directory | Out-Null
-        $menuCreated = $true
-        $wsh = New-Object -ComObject WScript.Shell
-        foreach ($app in $present) {
-            $item = $catalog[$app.Name]
-            $exe = Join-Path $install $item.Exe
-            $created += $exe
-            Build-Launcher $app.Name $exe
-            if ($item.Guard) {
-                $guardPath = Join-Path $install $item.Guard
-                $created += $guardPath
-                Copy-Item -LiteralPath (Join-Path (Join-Path $PSScriptRoot 'tools') $item.Guard) -Destination $guardPath
-            }
-            $linkPath = Join-Path $menu ($item.Title + '.lnk')
-            if (Test-Path -LiteralPath $linkPath) { throw "A shortcut already occupies $linkPath." }
-            $link = $wsh.CreateShortcut($linkPath)
-            $link.TargetPath = $exe
-            $link.WorkingDirectory = $install
-            $link.Save()
-            $links += $linkPath
-            $saved = Read-Shortcut $linkPath
-            if ($saved.TargetPath -ne $exe -or $saved.Arguments) {
-                throw "Shortcut verification failed: $linkPath"
+function Get-RunningApps {
+    @(Get-Process | Where-Object {
+        $_.ProcessName -in 'ChatGPT','Codex','codex-code-mode-host' -or
+        # Claude Code CLI も claude.exe のため、Desktop 本体(Store パッケージ)だけを対象にする。
+        ($_.ProcessName -eq 'Claude' -and (!$_.Path -or $_.Path -like '*\WindowsApps\*'))
+    } | Select-Object -ExpandProperty ProcessName -Unique)
+}
+
+function Wait-AppsClosed {
+    for ($try = 0; $try -lt 5; $try++) {
+        $running = @(Get-RunningApps)
+        if (!$running.Count) { return }
+        Write-Host "次のアプリが起動中です: $($running -join ', ')"
+        if ((Read-Host '完全に終了してから Enter を押してください (中止する場合は q)') -eq 'q') { break }
+    }
+    if (@(Get-RunningApps).Count) { throw '対象アプリを終了してから、もう一度実行してください。何も変更していません。' }
+}
+
+function Set-UninstallEntry([string]$Script) {
+    $command = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $Script + '" -Action Uninstall -Pause'
+    if (!$uninstallKey) { [IO.File]::WriteAllText((Join-Path $TestRoot 'uninstall-entry.txt'), $command); return }
+    New-Item -Path $uninstallKey -Force | Out-Null
+    Set-ItemProperty -Path $uninstallKey -Name DisplayName -Value 'Agent Workspace Gate'
+    Set-ItemProperty -Path $uninstallKey -Name DisplayVersion -Value '1.0.0'
+    Set-ItemProperty -Path $uninstallKey -Name UninstallString -Value $command
+    Set-ItemProperty -Path $uninstallKey -Name InstallLocation -Value $install
+    Set-ItemProperty -Path $uninstallKey -Name NoModify -Type DWord -Value 1
+    Set-ItemProperty -Path $uninstallKey -Name NoRepair -Type DWord -Value 1
+}
+
+function Remove-UninstallEntry {
+    if (!$uninstallKey) { [IO.File]::Delete((Join-Path $TestRoot 'uninstall-entry.txt')) }
+    elseif (Test-Path -LiteralPath $uninstallKey) { Remove-Item -LiteralPath $uninstallKey -Recurse -Force }
+}
+
+function Remove-File([string]$Path) {
+    if (Test-Path -LiteralPath $Path -PathType Leaf) { [IO.File]::Delete($Path) }
+}
+
+# 旧版(v0)を含め、インストール済みのスクリプトで権限を戻してから削除する。
+# -KeepFailed (更新時) は、戻せなかった制限のスクリプトと回復用ファイルを残して続行する。
+function Remove-Installation([switch]$KeepFailed) {
+    $state = Read-Receipt
+    if (Test-Path -LiteralPath $menu) {
+        Assert-PhysicalDirectory $menu
+        foreach ($name in $state.Components) {
+            $item = $catalog[$name]
+            $path = Join-Path $menu ($item.Title + '.lnk')
+            if ((Test-Path -LiteralPath $path) -and (Read-Shortcut $path).TargetPath -ne (Join-Path $install $item.Exe)) {
+                throw "このツールのものではないショートカットがあります: $path"
             }
         }
-        $created += $receipt
-        $data = [pscustomobject]@{ Version=1; Sid=$sid; Components=@($present.Name) } | ConvertTo-Json
-        [IO.File]::WriteAllText($receipt, $data)
-    } catch {
-        foreach ($link in $links) { [IO.File]::Delete($link) }
-        foreach ($file in $created) { [IO.File]::Delete($file) }
-        if ($menuCreated) { [IO.Directory]::Delete($menu, $false) }
-        [IO.Directory]::Delete($install, $false)
-        throw
     }
-    Get-InstallStatus
+    $failed = @{}
+    foreach ($name in $state.Components) {
+        if (!$catalog[$name].Guard) { continue }
+        try { Invoke-Guard $name 'Restore' | Out-Null } catch { $failed[$name] = $_.Exception.Message }
+    }
+    if ($failed.Count -and !$KeepFailed) {
+        throw ('権限を元に戻せないため、削除を中止しました。' + (($failed.GetEnumerator() | ForEach-Object { "$($_.Key): $($_.Value)" }) -join ' / '))
+    }
+    foreach ($name in $state.Components) {
+        $item = $catalog[$name]
+        Remove-File (Join-Path $menu ($item.Title + '.lnk'))
+        Remove-File (Join-Path $install $item.Exe)
+        if ($item.Guard -and !$failed.ContainsKey($name)) { Remove-File (Join-Path $install $item.Guard) }
+    }
+    Remove-UninstallEntry
+    Remove-File (Join-Path $install 'WorkspaceGate.ps1')
+    Remove-File $receipt
+    foreach ($dir in $menu, $install) {
+        if ((Test-Path -LiteralPath $dir) -and !@(Get-ChildItem -LiteralPath $dir -Force).Count) {
+            [IO.Directory]::Delete($dir, $false)
+        }
+    }
+    $failed
+}
+
+function Install-Launcher([string]$Name, [string]$Staged, [bool]$CopyGuard) {
+    $item = $catalog[$Name]
+    $exe = Join-Path $install $item.Exe
+    $linkPath = Join-Path $menu ($item.Title + '.lnk')
+    if (Test-Path -LiteralPath $linkPath) { throw "同名のショートカットがすでにあります: $linkPath" }
+    Copy-Item -LiteralPath $Staged -Destination $exe
+    if ($CopyGuard) {
+        Copy-Item -LiteralPath (Join-Path (Join-Path $PSScriptRoot 'tools') $item.Guard) -Destination (Join-Path $install $item.Guard)
+    }
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($linkPath)
+    $link.TargetPath = $exe
+    $link.WorkingDirectory = $install
+    $link.Save()
+    $saved = Read-Shortcut $linkPath
+    if ($saved.TargetPath -ne $exe -or $saved.Arguments) { throw "ショートカットを確認できません: $linkPath" }
+}
+
+function Install-OneClick {
+    $apps = @(Get-SupportedApps)
+    $old = if (Test-Path -LiteralPath $receipt -PathType Leaf) { Read-Receipt } else { $null }
+    if (!$old -and (Test-Path -LiteralPath $install) -and @(Get-ChildItem -LiteralPath $install -Force).Count) {
+        throw "install.json のないファイルが残っています。内容を確認してください: $install"
+    }
+    $previous = @(if ($old) { $old.Components })
+    $selected = @($apps | Where-Object {
+        $_.Available -and ($Component -eq 'All' -or $_.Name -eq $Component -or $_.Name -in $previous)
+    } | ForEach-Object Name)
+    if (!$selected.Count) { throw '対応アプリが見つかりません。何も変更していません。' }
+    Wait-AppsClosed
+
+    $errors = @{}
+    $staging = Join-Path ([IO.Path]::GetTempPath()) ('WorkspaceGateStaging.' + [guid]::NewGuid().ToString('N'))
+    New-Item -Path $staging -ItemType Directory | Out-Null
+    try {
+        # 旧版に触れる前にビルドする。
+        foreach ($name in $selected) {
+            try { Build-Launcher $name (Join-Path $staging $catalog[$name].Exe) } catch { $errors[$name] = $_.Exception.Message }
+        }
+        if ($errors.Count -eq $selected.Count) { throw "ランチャーを作成できません。何も変更していません: $($errors.Values | Select-Object -First 1)" }
+
+        $stuck = if ($old) { Remove-Installation -KeepFailed } else { @{} }
+        $components = @($catalog.Keys | Where-Object { $_ -in $selected -or $stuck.ContainsKey($_) })
+
+        foreach ($dir in $install, $menu) {
+            Assert-PhysicalDirectory (Split-Path (Split-Path $dir -Parent) -Parent)
+            if (!(Test-Path -LiteralPath $dir)) { New-Item -Path $dir -ItemType Directory -Force | Out-Null }
+            Assert-PhysicalDirectory $dir
+        }
+        # 途中で中断しても再実行・削除できるよう、receipt を最初に書く。
+        [IO.File]::WriteAllText($receipt, ([pscustomobject]@{ Version=1; Sid=$sid; Components=$components } | ConvertTo-Json))
+        $rootScript = Join-Path $install 'WorkspaceGate.ps1'
+        Copy-Item -LiteralPath $PSCommandPath -Destination $rootScript
+        Set-UninstallEntry $rootScript
+
+        foreach ($name in $selected) {
+            if ($errors.ContainsKey($name)) { continue }
+            try {
+                Install-Launcher $name (Join-Path $staging $catalog[$name].Exe) ([bool]$catalog[$name].Guard -and !$stuck.ContainsKey($name))
+            } catch { $errors[$name] = $_.Exception.Message }
+        }
+    } finally {
+        foreach ($item in $catalog.Values) { Remove-File (Join-Path $staging $item.Exe) }
+        [IO.Directory]::Delete($staging, $false)
+    }
+
+    foreach ($app in $apps) {
+        $name = $app.Name
+        $result = 'ランチャーのみ'
+        $reason = ''
+        if ($stuck.ContainsKey($name)) {
+            $result = '要確認'
+            $reason = "以前の制限を解除できないため、再設定していません: $($stuck[$name])"
+        } elseif ($name -notin $selected) {
+            $result = '未対応'
+            $reason = if ($app.Available) { '今回の対象外です。' } else { '対応アプリを検出できませんでした。' }
+        } elseif ($errors.ContainsKey($name)) {
+            $result = '未対応'
+            $reason = "ランチャーを登録できませんでした: $($errors[$name])"
+        } elseif (!$catalog[$name].Guard) {
+            $reason = 'CLI には保存場所の制限はありません。'
+        } else {
+            try {
+                if ($env:SystemDrive -ne 'C:' -or [IO.DriveInfo]::new('C:\').DriveFormat -ne 'NTFS') { throw 'C: の NTFS 環境が必要です。' }
+                & $testScript -Component $name | Out-Null
+                Invoke-Guard $name 'Apply' | Out-Null
+                $result = '制限あり'
+            } catch { $reason = "制限を設定できませんでした: $($_.Exception.Message)" }
+        }
+        [pscustomobject]@{ App=$name; Result=$result; Reason=$reason }
+    }
 }
 
 function Get-InstallStatus {
@@ -200,9 +341,10 @@ function Get-InstallStatus {
             $shortcut = Read-Shortcut $path
             $ready = $shortcut.TargetPath -eq $exe -and !$shortcut.Arguments
         }
-        $guardState = if ($item.Guard -and (Test-Path -LiteralPath (Join-Path $install $item.Backup))) {
-            (& (Join-Path $install $item.Guard) -Action Status).Active
-        } else { $false }
+        $guardState = $false
+        if ($item.Guard -and (Test-Path -LiteralPath (Join-Path $install $item.Backup))) {
+            try { $guardState = (& (Join-Path $install $item.Guard) -Action Status).Active } catch { Write-Warning $_.Exception.Message }
+        }
         [pscustomobject]@{ Component=$name; LauncherReady=$ready; GuardActive=$guardState }
     }
 }
@@ -252,49 +394,43 @@ function Invoke-Guard([string]$Name, [string]$Operation) {
 }
 
 function Uninstall-Launchers {
-    $state = Read-Receipt
-    if (Test-Path -LiteralPath $menu) { Assert-PhysicalDirectory $menu }
-    foreach ($name in $state.Components) {
-        $item = $catalog[$name]
-        $path = Join-Path $menu ($item.Title + '.lnk')
-        if ((Test-Path -LiteralPath $path) -and (Read-Shortcut $path).TargetPath -ne (Join-Path $install $item.Exe)) {
-            throw "An unrelated shortcut occupies the install location: $path"
-        }
+    if (!(Test-Path -LiteralPath $receipt -PathType Leaf)) {
+        Write-Host 'Agent Workspace Gate はインストールされていません。'
+        return
     }
-    foreach ($name in $state.Components) {
-        if ($catalog[$name].Guard) { Invoke-Guard $name 'Restore' }
-    }
-    foreach ($name in $state.Components) {
-        $item = $catalog[$name]
-        [IO.File]::Delete((Join-Path $menu ($item.Title + '.lnk')))
-        [IO.File]::Delete((Join-Path $install $item.Exe))
-        if ($item.Guard) { [IO.File]::Delete((Join-Path $install $item.Guard)) }
-    }
-    [IO.File]::Delete($receipt)
-    foreach ($dir in $menu,$install) {
-        if ((Test-Path -LiteralPath $dir) -and !@(Get-ChildItem -LiteralPath $dir -Force).Count) {
-            [IO.Directory]::Delete($dir, $false)
-        }
-    }
-    [pscustomobject]@{ Installed=$false }
+    Wait-AppsClosed
+    # インストール先がカレントディレクトリだと削除できない。
+    [Environment]::CurrentDirectory = [IO.Path]::GetTempPath()
+    Remove-Installation | Out-Null
+    Write-Host '権限を元に戻し、Agent Workspace Gate を削除しました。'
 }
 
 $testScript = Join-Path (Join-Path $PSScriptRoot 'tests') 'Test-WorkspaceGuards.ps1'
 switch ($Action) {
     'Check' {
-        [pscustomobject]@{
-            DotNetCompilerAvailable=[bool]$csc
-            CDriveAvailable=[IO.Directory]::Exists('C:\')
-            Apps=@(Get-SupportedApps)
-        }
+        [pscustomobject]@{ DotNetCompilerAvailable=[bool]$csc; CDriveAvailable=[IO.Directory]::Exists('C:\') } | Format-List
+        Get-SupportedApps | Format-List
     }
     'Test' {
         if ($PSCmdlet.ShouldProcess('temporary directories', 'compile and test the launchers and access guards')) {
             Test-Builds
             & $testScript
+            & (Join-Path (Join-Path $PSScriptRoot 'tests') 'Test-Install.ps1')
         }
     }
-    'Install' { if ($PSCmdlet.ShouldProcess($install, 'install workspace launchers for the current user')) { Install-Launchers } }
+    'Install' {
+        if ($PSCmdlet.ShouldProcess($install, 'install workspace launchers and available guards for the current user')) {
+            try {
+                $results = @(Install-OneClick)
+                Write-Host ''
+                Write-Host '--- 結果 ---'
+                foreach ($r in $results) { Write-Host ("{0}: {1} {2}" -f $r.App, $r.Result, $r.Reason) }
+            } catch {
+                Write-Host "インストールに失敗しました: $($_.Exception.Message)"
+                exit 1
+            }
+        }
+    }
     'Status' { Get-InstallStatus }
     { $_ -in 'ApplyGuard','RemoveGuard' } {
         if ($Component -notin 'Codex','ClaudeDesktop') { throw 'Specify -Component Codex or ClaudeDesktop.' }
@@ -312,7 +448,7 @@ switch ($Action) {
             throw 'Production guards in this release require Windows on C: with NTFS.'
         }
         $runningNames = if ($Component -eq 'Codex') { @('ChatGPT','Codex','codex-code-mode-host') } else { @('Claude') }
-        if (@(Get-Process | Where-Object ProcessName -In $runningNames).Count) {
+        if (@(Get-RunningApps | Where-Object { $_ -in $runningNames }).Count) {
             throw 'Close the target desktop application before changing its default workspace permissions.'
         }
         if ($PSCmdlet.ShouldProcess($Component, 'test and apply a narrow Windows access rule to the default workspace')) {
@@ -320,5 +456,12 @@ switch ($Action) {
             Invoke-Guard $Component 'Apply'
         }
     }
-    'Uninstall' { if ($PSCmdlet.ShouldProcess($install, 'restore workspace permissions and uninstall this tool')) { Uninstall-Launchers } }
+    'Uninstall' {
+        if ($PSCmdlet.ShouldProcess($install, 'restore workspace permissions and uninstall this tool')) {
+            $code = 0
+            try { Uninstall-Launchers } catch { Write-Host "削除に失敗しました: $($_.Exception.Message)"; $code = 1 }
+            if ($Pause) { Read-Host 'Enter で閉じます' | Out-Null }
+            exit $code
+        }
+    }
 }

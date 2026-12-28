@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding()]
 param([ValidateSet('All','Codex','ClaudeDesktop')][string]$Component = 'All')
 Set-StrictMode -Version Latest
@@ -55,43 +55,72 @@ function Test-CodexGuard {
 function Test-ClaudeScratchGuard {
     $script = Join-Path $tools 'Manage-ClaudeScratchGuard.ps1'
     $fixture = Join-Path $temp ('ClaudeWorkspaceGateTest.' + [guid]::NewGuid().ToString('N'))
-    $scratch = Join-Path $fixture 'scratch-workspaces'
-    $probe = Join-Path $scratch 'new-session'
-    $history = Join-Path $fixture 'claude-code-sessions'
-    $historyFile = Join-Path $history 'sentinel'
+    $journal = Join-Path $fixture 'scratch-access-backup.json'
+    $orgId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    $scratch = Join-Path $fixture 'Claude\scratch-workspaces'
+    $account = Join-Path $scratch 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    $org = Join-Path $account $orgId
+    $session = Join-Path $org 'scratch-2025-01-01-abcdef'
+    $storeScratch = Join-Path $fixture 'Claude-Data\Claude_test\scratch-workspaces'
+    $sentinel = Join-Path $session 'sentinel.txt'
+    function Get-Dacl([string]$Path) { (Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm($access) }
     try {
-        [void][IO.Directory]::CreateDirectory($history)
-        [IO.File]::WriteAllText($historyFile,'original')
-        $before = (Get-Acl -LiteralPath $history).GetSecurityDescriptorSddlForm($access)
-        if (!(& $script -Action Apply -TestProfile $fixture).Active) { throw 'Claude scratch guard did not verify.' }
-        Confirm-DirectoryDenied $probe
-        [IO.File]::AppendAllText($historyFile,' writable')
-        if ((Get-Content -LiteralPath $historyFile -Raw) -cne 'original writable' -or
-            (Get-Acl -LiteralPath $history).GetSecurityDescriptorSddlForm($access) -cne $before) {
-            throw 'The separate Claude session data changed unexpectedly.'
+        # 保存先がまだない場合は作成し、解除で削除する。
+        [void][IO.Directory]::CreateDirectory((Join-Path $fixture 'Claude'))
+        if (!(& $script -Action Apply -TestProfile $fixture).Active) { throw 'Empty-profile guard is inactive.' }
+        Confirm-DirectoryDenied $account
+        & $script -Action Restore -TestProfile $fixture | Out-Null
+        if (Test-Path -LiteralPath $scratch) { throw 'A created scratch root was not removed on restore.' }
+
+        [void][IO.Directory]::CreateDirectory($session)
+        [void][IO.Directory]::CreateDirectory($storeScratch)
+        [IO.File]::WriteAllText($sentinel, 'original')
+        $original = @{}
+        foreach ($path in $scratch,$account,$org,$session,$sentinel,$storeScratch) { $original[$path] = Get-Dacl $path }
+        $result = & $script -Action Apply -TestProfile $fixture
+        if (!$result.Active -or $result.Verified -ne 4) { throw 'Claude fixture guard did not verify all four directories.' }
+        Confirm-DirectoryDenied (Join-Path $org 'scratch-2025-01-02-new')
+        Confirm-DirectoryDenied (Join-Path $account 'cccccccc-cccc-4ccc-8ccc-cccccccccccc')
+        Confirm-DirectoryDenied (Join-Path $scratch 'dddddddd-dddd-4ddd-8ddd-dddddddddddd')
+        Confirm-DirectoryDenied (Join-Path $storeScratch 'dddddddd-dddd-4ddd-8ddd-dddddddddddd')
+        [IO.File]::AppendAllText($sentinel, ' writable')
+        [void][IO.Directory]::CreateDirectory((Join-Path $session 'work'))
+        foreach ($path in $session,$sentinel) {
+            if ((Get-Dacl $path) -cne $original[$path]) { throw "An existing session ACL changed: $path" }
         }
-        if ((& $script -Action Restore -TestProfile $fixture).Active -or (Test-Path -LiteralPath $scratch)) {
-            throw 'The Claude fixture failed to return to its original state.'
+
+        # ACL の差し戻しと、未保護の account の出現はどちらも inactive。
+        $acl = Get-Acl -LiteralPath $scratch
+        $guarded = $acl.GetSecurityDescriptorSddlForm($access)
+        $acl.SetSecurityDescriptorSddlForm($original[$scratch], $access)
+        Set-Acl -LiteralPath $scratch -AclObject $acl
+        if ((& $script -Action Status -TestProfile $fixture).Active) { throw 'ACL drift was not detected.' }
+        $newAccount = Join-Path $scratch 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+        [void][IO.Directory]::CreateDirectory($newAccount)
+        $acl.SetSecurityDescriptorSddlForm($guarded, $access)
+        Set-Acl -LiteralPath $scratch -AclObject $acl
+        if ((& $script -Action Status -TestProfile $fixture).Active) { throw 'A new account directory was not detected.' }
+
+        & $script -Action Restore -TestProfile $fixture | Out-Null
+        foreach ($path in $scratch,$account,$org,$session,$sentinel,$storeScratch) {
+            if ((Get-Dacl $path) -cne $original[$path]) { throw "Claude restore was not exact: $path" }
         }
-        [void][IO.Directory]::CreateDirectory($probe)
-        $scratchBefore = (Get-Acl -LiteralPath $scratch).GetSecurityDescriptorSddlForm($access)
-        $refused = $false
-        try { & $script -Action Apply -TestProfile $fixture | Out-Null } catch {
-            if ($_.Exception.Message -notmatch 'already contains data') { throw }
-            $refused = $true
+        [void][IO.Directory]::CreateDirectory((Join-Path $org 'scratch-2025-01-03-after'))
+
+        # 適用できないフォルダーがあれば、何も変更しない。
+        $acl = Get-Acl -LiteralPath $org
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.WindowsIdentity]::GetCurrent().User, 'CreateDirectories', 'None', 'None', 'Deny'))
+        Set-Acl -LiteralPath $org -AclObject $acl
+        $failed = $false
+        try { & $script -Action Apply -TestProfile $fixture | Out-Null } catch { $failed = $true }
+        if (!$failed -or (Test-Path -LiteralPath $journal) -or (Get-Dacl $scratch) -cne $original[$scratch]) {
+            throw 'A refused apply left changes behind.'
         }
-        if (!$refused -or (Get-Acl -LiteralPath $scratch).GetSecurityDescriptorSddlForm($access) -cne $scratchBefore) {
-            throw 'The Claude guard must leave nonempty scratch data alone.'
-        }
-        'PASS: Claude guard blocks empty scratch roots, preserves session data, and skips existing scratch work.'
+        'PASS: Claude guard blocks new account/org/session folders in both locations, keeps existing sessions, detects drift, and restores exact DACLs.'
     } finally {
-        if (Test-Path -LiteralPath (Join-Path $fixture 'scratch-access-backup.json') -PathType Leaf) {
-            & $script -Action Restore -TestProfile $fixture | Out-Null
-        }
-        [IO.File]::Delete($historyFile)
-        foreach ($path in $probe,$scratch,$history,$fixture) {
-            if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path, $false) }
-        }
+        if (Test-Path -LiteralPath $journal -PathType Leaf) { & $script -Action Restore -TestProfile $fixture | Out-Null }
+        if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
     }
 }
 
